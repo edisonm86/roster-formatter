@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roster Formatter</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px 16px 64px; background: #f3f5f7; color: #18222d; font: 16px/1.5 system-ui, "Segoe UI", Roboto, Arial, sans-serif; }
+  main { max-width: 820px; margin: 0 auto; }
+  h1 { margin: 0 0 4px; font-size: 28px; }
+  h2 { margin: 32px 0 8px; font-size: 18px; }
+  p { margin: 0 0 16px; }
+  .muted { color: #536171; }
+  #drop { padding: 32px 16px; border: 2px dashed #8796a5; border-radius: 6px; background: #fff; text-align: center; }
+  #drop.over { border-color: #0b5cad; background: #eaf3fc; }
+  button { padding: 9px 14px; border: 1px solid #0b5cad; border-radius: 4px; background: #0b5cad; color: #fff; font: inherit; cursor: pointer; }
+  button:hover { background: #084a8c; }
+  button.plain { background: #fff; color: #0b5cad; }
+  button.plain:hover { background: #eaf3fc; }
+  button:focus-visible { outline: 3px solid #f0a92e; outline-offset: 2px; }
+  .buttons { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+  .scroll { overflow-x: auto; background: #fff; border: 1px solid #cfd7df; border-radius: 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { padding: 8px 12px; border-bottom: 1px solid #e3e8ed; text-align: left; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  .error { padding: 12px 16px; border-left: 4px solid #b3261e; background: #fdeeed; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Roster Formatter</h1>
+  <p class="muted">Turns one roster export into the upload file each platform needs. Everything runs in your browser, and no data leaves your computer.</p>
+
+  <div id="drop">
+    <p>Drop a roster CSV here</p>
+    <div class="buttons">
+      <button id="choose">Choose a file</button>
+      <button id="sample" class="plain">Try it with sample data</button>
+    </div>
+    <input id="file" type="file" accept=".csv,text/csv" hidden>
+  </div>
+
+  <div id="results" aria-live="polite"></div>
+</main>
+
+<script>
+"use strict";
+
+// Public version, rewritten to keep internal processes private.
+// Column names, rules, and file layouts are generic. Sample students are fictional.
+
+/* ---- Settings: change these to match your own export and platforms ---- */
+
+const REQUIRED = ["student_id", "first_name", "last_name", "email", "group", "status", "account_created"];
+const ACTIVE_STATUS = "active";
+
+const fullName = s => `${s.first_name} ${s.last_name}`.trim();
+
+const OUTPUTS = [
+  { label: "Course platform", file: "course-platform",
+    columns: { "Email": s => s.email, "Full Name": fullName, "External ID": s => s.student_id } },
+  { label: "Team chat", file: "team-chat",
+    columns: { "email": s => s.email, "display_name": fullName, "channel": s => s.group.toLowerCase() } },
+  { label: "Learning management system", file: "lms",
+    columns: { "user_id": s => s.student_id, "login": s => s.email, "full_name": fullName, "section": s => s.group } },
+];
+
+const SAMPLE = `student_id,first_name,last_name,email,group,status,account_created
+1001,Ada,Marsh,ada.marsh@example.com,Spring-A,Active,
+1002,Ben,Okoro,ben.okoro@example.com,Spring-A,Active,2026-01-05
+1003,Carla,"Diaz, Jr.",carla.diaz@example.com,Spring-A,Active,
+1004,Dev,Patel,dev.patel@example.com,Spring-B,Withdrawn,
+1005,Elin,Berg,elin.berg@example.com,Spring-B,Active,
+1006,Femi,Cole,,Spring-B,Active,
+1007,Ada,Marsh,ADA.MARSH@example.com,Spring-A,Active,
+`;
+
+/* ---- CSV ---- */
+
+function parseCSV(text) {
+  const rows = [];
+  let row = [], field = "", quoted = false;
+  text = text.replace(/^\uFEFF/, "");
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c !== '"') field += c;
+      else if (text[i + 1] === '"') { field += '"'; i++; }
+      else quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === ",") { row.push(field); field = ""; }
+    else if (c === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
+    else if (c !== "\r") field += c;
+  }
+  if (field || row.length) { row.push(field); rows.push(row); }
+  return rows.filter(r => r.some(v => v.trim()));
+}
+
+// Spreadsheets can run a cell that starts with = + - or @ as a formula.
+// A leading apostrophe makes them treat it as text.
+function csvCell(value) {
+  let v = String(value);
+  if (/^[=+\-@\t\r]/.test(v)) v = "'" + v;
+  return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+}
+
+function toCSV(columns, students) {
+  const lines = [Object.keys(columns)];
+  for (const s of students) lines.push(Object.values(columns).map(get => get(s)));
+  return lines.map(line => line.map(csvCell).join(",")).join("\r\n");
+}
+
+/* ---- Sorting students into "upload" and "skip" ---- */
+
+function sortRoster(text) {
+  const [head, ...rows] = parseCSV(text);
+  if (!head || !rows.length) throw new Error("This file has no student rows.");
+  const names = head.map(h => h.trim());
+  const missing = REQUIRED.filter(name => !names.includes(name));
+  if (missing.length) throw new Error("Missing columns: " + missing.join(", "));
+
+  const upload = [], skipped = [], seen = new Set();
+  for (const row of rows) {
+    const s = Object.fromEntries(names.map((name, i) => [name, (row[i] || "").trim()]));
+    const email = s.email.toLowerCase();
+    let reason = "";
+    if (s.account_created) reason = "Already has an account";
+    else if (s.status.toLowerCase() !== ACTIVE_STATUS) reason = "Not active";
+    else if (!email) reason = "No email address";
+    else if (seen.has(email)) reason = "Duplicate email";
+    if (reason) skipped.push({ ...s, reason });
+    else { seen.add(email); upload.push(s); }
+  }
+  return { upload, skipped };
+}
+
+/* ---- Page ---- */
+
+const $ = id => document.getElementById(id);
+
+// Roster values are only ever added as text, never as HTML.
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function table(headings, rows) {
+  const t = el("table"), headRow = t.createTHead().insertRow(), body = t.createTBody();
+  headings.forEach(h => headRow.append(el("th", h)));
+  rows.forEach(cells => {
+    const tr = body.insertRow();
+    cells.forEach(c => tr.insertCell().append(c));
+  });
+  const wrap = el("div", undefined, "scroll");
+  wrap.append(t);
+  return wrap;
+}
+
+function download(name, content) {
+  const link = el("a");
+  link.href = URL.createObjectURL(new Blob(["\uFEFF" + content], { type: "text/csv" }));
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function show(text) {
+  const results = $("results");
+  results.replaceChildren();
+  let roster;
+  try { roster = sortRoster(text); }
+  catch (err) {
+    results.append(el("h2", "Couldn't use this file"), el("p", err.message, "error"));
+    return;
+  }
+  const { upload, skipped } = roster;
+
+  results.append(el("h2", `Ready to upload: ${upload.length}`));
+  if (upload.length) {
+    const now = new Date();
+    const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+    results.append(table(["Platform", "Columns", ""], OUTPUTS.map(out => {
+      const button = el("button", "Download");
+      button.setAttribute("aria-label", `Download ${out.label} file`);
+      button.onclick = () => download(`${out.file}-${date}.csv`, toCSV(out.columns, upload));
+      return [out.label, Object.keys(out.columns).join(", "), button];
+    })));
+    results.append(el("h2", "Students in these files"));
+    results.append(table(["Name", "Email", "Group"], upload.map(s => [fullName(s), s.email, s.group])));
+  } else results.append(el("p", "Every student was skipped. The reasons are listed below."));
+
+  if (skipped.length) {
+    results.append(el("h2", `Skipped: ${skipped.length}`));
+    results.append(table(["Name", "Email", "Reason"], skipped.map(s => [fullName(s), s.email || "none", s.reason])));
+  }
+}
+
+const readFile = file => { if (file) file.text().then(show); };
+
+$("choose").onclick = () => $("file").click();
+$("file").onchange = e => { readFile(e.target.files[0]); e.target.value = ""; };
+$("sample").onclick = () => show(SAMPLE);
+
+const drop = $("drop");
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); readFile(e.dataTransfer.files[0]); };
+</script>
+</body>
+</html>
