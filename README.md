@@ -6,7 +6,7 @@ A single-page tool that turns one student roster into the separate upload files 
 
 ## Try it
 
-Download `index.html`, open it in a browser, and choose **Try it with sample data**. There's nothing to install.
+[Open the live version](https://edisonm86.github.io/roster-formatter/) and choose **Try it with sample data**. You can also download `index.html` and open it in a browser.
 
 ## What it does
 
